@@ -135,16 +135,23 @@ impl Engine {
             quiet(buffer);
         } else {
             let track_index = self.index;
-            for index in 0..buffer.len() / 2 {
-                if self.index * 2 >= self.samples.len() {
-                    buffer[index * 2] = 0.0;
-                    buffer[index * 2 + 1] = 0.0;
-                } else {
-                    buffer[index * 2] = self.samples[self.index * 2];
-                    buffer[index * 2 + 1] = self.samples[self.index * 2 + 1];
-                }
-                self.index += 1;
+            let frames = buffer.len() / 2;
+            let sample_frames = self.samples.len() / 2;
+            let avail_frames = sample_frames.saturating_sub(self.index);
+            let copy_frames = frames.min(avail_frames);
+            let copy_samples = copy_frames * 2;
+            let total_samples = frames * 2;
+            let src_start = self.index * 2;
+
+            if copy_samples > 0 {
+                buffer[..copy_samples]
+                    .copy_from_slice(&self.samples[src_start..src_start + copy_samples]);
             }
+            if copy_samples < total_samples {
+                buffer[copy_samples..total_samples].fill(0.0);
+            }
+            self.index += frames;
+
             self.retrigger.process(track_index, buffer);
             self.trance_gate.process(track_index, buffer);
         }
@@ -153,9 +160,7 @@ impl Engine {
 
 /// Fill a buffer with silence.
 pub fn quiet(buffer: &mut [f32]) {
-    for sample in buffer.iter_mut() {
-        *sample = 0.0;
-    }
+    buffer.fill(0.0);
 }
 
 #[cfg(test)]

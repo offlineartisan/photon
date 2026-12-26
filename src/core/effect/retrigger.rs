@@ -128,36 +128,160 @@ impl Retrigger {
             Some(current_index) => current_index,
             None => return,
         };
-        for index in 0..buffer.len() / 2 {
+        let frames = buffer.len() / 2;
+        if frames == 0 || parameters.repeat_end <= parameters.repeat_start {
+            return;
+        }
+
+        let sample_frames = self.samples.len() / 2;
+        let fade = parameters.fade_threshold;
+        let fade_f = fade as f32;
+        let until = parameters.repeat_start + fade;
+        let after = parameters.repeat_end - fade;
+        let mix = parameters.mix_factor;
+        let dry = 1.0 - mix;
+
+        let mut idx = 0;
+        while idx < frames {
             if current_index >= parameters.repeat_end {
                 current_index = parameters.repeat_start;
             }
+            let rem = frames - idx;
 
-            let fade_factor = parameters.fade_factor(current_index);
+            if current_index >= until && current_index <= after {
+                let run = rem.min(after - current_index + 1);
+                if current_index + run <= sample_frames && track_index + idx + run <= sample_frames
+                {
+                    let dst = &mut buffer[idx * 2..(idx + run) * 2];
+                    let ret = &self.samples[current_index * 2..(current_index + run) * 2];
+                    let orig =
+                        &self.samples[(track_index + idx) * 2..(track_index + idx + run) * 2];
+                    for ((d, &r), &o) in dst.iter_mut().zip(ret).zip(orig) {
+                        *d = (1.0 * r * mix) + (o * dry);
+                    }
+                    idx += run;
+                    current_index += run;
+                    continue;
+                }
+            }
 
-            let (retrigger_0, retrigger_1) = if current_index * 2 >= self.samples.len() {
-                (0.0, 0.0)
+            let seg_end = if current_index < until {
+                until.min(parameters.repeat_end)
+            } else if current_index <= after {
+                (after + 1).min(parameters.repeat_end)
             } else {
-                (
-                    fade_factor * self.samples[current_index * 2] * parameters.mix_factor,
-                    fade_factor * self.samples[current_index * 2 + 1] * parameters.mix_factor,
-                )
+                parameters.repeat_end
             };
+            let run = rem.min(seg_end - current_index);
+            let dst = &mut buffer[idx * 2..(idx + run) * 2];
+            for (k, frame) in dst.chunks_exact_mut(2).enumerate() {
+                let ci = current_index + k;
+                let fade_factor = if ci < until {
+                    (fade - (until - ci) + 1) as f32 / fade_f
+                } else if ci > after {
+                    (fade - (ci - after) + 1) as f32 / fade_f
+                } else {
+                    1.0
+                };
 
-            let (original_0, original_1) = if (track_index + index) * 2 >= self.samples.len() {
-                (0.0, 0.0)
-            } else {
-                (
-                    self.samples[(track_index + index) * 2] * (1.0 - parameters.mix_factor),
-                    self.samples[(track_index + index) * 2 + 1] * (1.0 - parameters.mix_factor),
-                )
-            };
+                let (r0, r1) = if ci >= sample_frames {
+                    (0.0, 0.0)
+                } else {
+                    (
+                        fade_factor * self.samples[ci * 2] * mix,
+                        fade_factor * self.samples[ci * 2 + 1] * mix,
+                    )
+                };
 
-            buffer[index * 2] = retrigger_0 + original_0;
-            buffer[index * 2 + 1] = retrigger_1 + original_1;
+                let ti = track_index + idx + k;
+                let (o0, o1) = if ti >= sample_frames {
+                    (0.0, 0.0)
+                } else {
+                    (self.samples[ti * 2] * dry, self.samples[ti * 2 + 1] * dry)
+                };
 
-            current_index += 1;
+                frame[0] = r0 + o0;
+                frame[1] = r1 + o1;
+            }
+            idx += run;
+            current_index += run;
         }
         self.index = Some(current_index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{Retrigger, RetriggerParameters};
+
+    fn ref_process(
+        samples: &[f32],
+        params: RetriggerParameters,
+        current_index: &mut usize,
+        track_index: usize,
+        buffer: &mut [f32],
+    ) {
+        for index in 0..buffer.len() / 2 {
+            if *current_index >= params.repeat_end {
+                *current_index = params.repeat_start;
+            }
+            let fade_factor = params.fade_factor(*current_index);
+            let (r0, r1) = if *current_index * 2 >= samples.len() {
+                (0.0, 0.0)
+            } else {
+                (
+                    fade_factor * samples[*current_index * 2] * params.mix_factor,
+                    fade_factor * samples[*current_index * 2 + 1] * params.mix_factor,
+                )
+            };
+            let (o0, o1) = if (track_index + index) * 2 >= samples.len() {
+                (0.0, 0.0)
+            } else {
+                (
+                    samples[(track_index + index) * 2] * (1.0 - params.mix_factor),
+                    samples[(track_index + index) * 2 + 1] * (1.0 - params.mix_factor),
+                )
+            };
+            buffer[index * 2] = r0 + o0;
+            buffer[index * 2 + 1] = r1 + o1;
+            *current_index += 1;
+        }
+    }
+
+    #[test]
+    fn retrigger_parity_across_wraps_and_eof() {
+        let samples = Arc::new(
+            (0..44100 * 4)
+                .map(|i| (i as f32 * 0.0173).sin())
+                .collect::<Vec<_>>(),
+        );
+        for &mix in &[0.0f32, 0.5, 0.8, 1.0] {
+            let params = RetriggerParameters::new(1000, 60.0 / 256.0 * 4.0 / 16.0, mix);
+            let mut rt = Retrigger::new(samples.clone());
+            rt.initialize(params);
+            let mut ref_idx = params.repeat_start;
+            for blk in 0..16 {
+                let ti = blk * 2048;
+                let mut got = vec![0.0f32; 4096];
+                let mut expected = vec![0.0f32; 4096];
+                rt.process(ti, &mut got);
+                ref_process(&samples, params, &mut ref_idx, ti, &mut expected);
+                assert_eq!(rt.index, Some(ref_idx));
+                for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "mix={} blk={} i={}", mix, blk, i);
+                }
+            }
+            let ti_eof = samples.len() / 2 - 100;
+            let mut got = vec![0.0f32; 4096];
+            let mut expected = vec![0.0f32; 4096];
+            rt.process(ti_eof, &mut got);
+            ref_process(&samples, params, &mut ref_idx, ti_eof, &mut expected);
+            assert_eq!(rt.index, Some(ref_idx));
+            for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "eof mix={} i={}", mix, i);
+            }
+        }
     }
 }

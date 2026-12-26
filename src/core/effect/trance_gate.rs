@@ -88,35 +88,133 @@ impl TranceGate {
             Some(parameters) => parameters,
             None => return,
         };
-        for index in 0..buffer.len() / 2 {
-            if self.counter >= parameters.gate_length {
-                self.counter = 0;
-            }
+        let frames = buffer.len() / 2;
+        if frames == 0 || parameters.gate_length == 0 {
+            return;
+        }
 
-            let mut gate_factor = if self.counter < parameters.gate_midpoint {
-                if self.counter > parameters.fade_out {
-                    1.0 - (self.counter - parameters.fade_out) as f32 / parameters.fade_in as f32
+        let gate_length = parameters.gate_length;
+        let gate_midpoint = parameters.gate_midpoint;
+        let fade_out = parameters.fade_out;
+        let fade_in_f = parameters.fade_in as f32;
+        let mix_factor = parameters.mix_factor;
+        let dry = 1.0 - mix_factor;
+        let scale_base = 1.0 - 0.1;
+        let gain_high = (1.0 * scale_base + 0.1) * mix_factor + dry;
+        let gain_low = (0.0 * scale_base + 0.1) * mix_factor + dry;
+        let mid_plus_fade = gate_midpoint.saturating_add(fade_out).min(gate_length);
+
+        let mut counter = self.counter;
+        let mut idx = 0;
+
+        while idx < frames {
+            if counter >= gate_length {
+                counter = 0;
+            }
+            let rem = frames - idx;
+            if counter < gate_midpoint {
+                if counter <= fade_out {
+                    let seg_end = fade_out.saturating_add(1).min(gate_midpoint);
+                    let run = rem.min(seg_end - counter);
+                    for sample in &mut buffer[idx * 2..(idx + run) * 2] {
+                        *sample *= gain_high;
+                    }
+                    idx += run;
+                    counter += run;
+                } else {
+                    let run = rem.min(gate_midpoint - counter);
+                    let seg = &mut buffer[idx * 2..(idx + run) * 2];
+                    for (k, frame) in seg.chunks_exact_mut(2).enumerate() {
+                        let c = counter + k;
+                        let mut gf = 1.0 - (c - fade_out) as f32 / fade_in_f;
+                        gf = gf * scale_base + 0.1;
+                        gf = gf * mix_factor + dry;
+                        frame[0] *= gf;
+                        frame[1] *= gf;
+                    }
+                    idx += run;
+                    counter += run;
+                }
+            } else {
+                let after_mid = counter - gate_midpoint;
+                if after_mid <= fade_out {
+                    let seg_end = mid_plus_fade.saturating_add(1).min(gate_length);
+                    let run = rem.min(seg_end - counter);
+                    for sample in &mut buffer[idx * 2..(idx + run) * 2] {
+                        *sample *= gain_low;
+                    }
+                    idx += run;
+                    counter += run;
+                } else {
+                    let run = rem.min(gate_length - counter);
+                    let seg = &mut buffer[idx * 2..(idx + run) * 2];
+                    for (k, frame) in seg.chunks_exact_mut(2).enumerate() {
+                        let c = counter + k;
+                        let mut gf = (c - gate_midpoint - fade_out) as f32 / fade_in_f;
+                        gf = gf * scale_base + 0.1;
+                        gf = gf * mix_factor + dry;
+                        frame[0] *= gf;
+                        frame[1] *= gf;
+                    }
+                    idx += run;
+                    counter += run;
+                }
+            }
+        }
+        self.counter = counter;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TranceGate, TranceGateParameters};
+
+    fn ref_process(params: TranceGateParameters, counter: &mut usize, buffer: &mut [f32]) {
+        for index in 0..buffer.len() / 2 {
+            if *counter >= params.gate_length {
+                *counter = 0;
+            }
+            let mut gate_factor = if *counter < params.gate_midpoint {
+                if *counter > params.fade_out {
+                    1.0 - (*counter - params.fade_out) as f32 / params.fade_in as f32
                 } else {
                     1.0
                 }
             } else {
-                let after_midpoint = self.counter - parameters.gate_midpoint;
-                if after_midpoint > parameters.fade_out {
-                    (after_midpoint - parameters.fade_out) as f32 / parameters.fade_in as f32
+                let after_midpoint = *counter - params.gate_midpoint;
+                if after_midpoint > params.fade_out {
+                    (after_midpoint - params.fade_out) as f32 / params.fade_in as f32
                 } else {
                     0.0
                 }
             };
-
-            // Transform gate_factor such that its baseline is 0.1
             gate_factor = gate_factor * (1.0 - 0.1) + 0.1;
-            // Transform gate_factor relative to the mix_factor
-            gate_factor = gate_factor * parameters.mix_factor + (1.0 - parameters.mix_factor);
-
+            gate_factor = gate_factor * params.mix_factor + (1.0 - params.mix_factor);
             buffer[index * 2] *= gate_factor;
             buffer[index * 2 + 1] *= gate_factor;
+            *counter += 1;
+        }
+    }
 
-            self.counter += 1;
+    #[test]
+    fn trance_gate_parity_across_wraps() {
+        for &mix in &[0.0f32, 0.5, 0.8, 1.0] {
+            let params = TranceGateParameters::new(60.0 / 256.0 * 4.0 / 8.0, mix);
+            let mut tg = TranceGate::new();
+            tg.initialize(params);
+            let mut ref_counter = 0usize;
+            for blk in 0..16 {
+                let mut got: Vec<f32> = (0..4096)
+                    .map(|i| ((blk * 4096 + i) as f32 * 0.0173).sin())
+                    .collect();
+                let mut expected = got.clone();
+                tg.process(blk * 2048, &mut got);
+                ref_process(params, &mut ref_counter, &mut expected);
+                assert_eq!(tg.counter, ref_counter);
+                for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "mix={} blk={} i={}", mix, blk, i);
+                }
+            }
         }
     }
 }

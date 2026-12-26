@@ -11,7 +11,7 @@ cpal = "0.13.5"
 eframe = "0.18.0"
 enum-iterator = "1.1.3"
 log = "0.4.17"
-log_buffer = "1.2.0"
+log_buffer = { git = "https://github.com/offlineartisan/rust-log_buffer", rev = "5a7792a0eabb48c2be9ed266c38b6342b75cb2cf" }
 rtrb = "0.2.2"
 simplelog = "0.12.0"
 symphonia = { version = "0.5.1", features = ["mp3"] }
